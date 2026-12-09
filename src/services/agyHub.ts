@@ -71,6 +71,12 @@ export const agyState = {
     hostRestartPending: false,
     /** What the keeper last did to this window's hub, for bug reports; never an address. */
     lastHubAction: '',
+    /** Detail of the last report offered, for the dev control channel. */
+    lastReport: '',
+    /** Dev control only: run the Windows/Linux verified switch on macOS. */
+    devForceVerify: false,
+    /** Dev control only: never confirm, to exercise the timeout, rollback and report. */
+    devFailSwitch: false,
 };
 
 interface AgyProcess { pid: string; ppid: number; args: string }
@@ -235,7 +241,8 @@ export class AgyHubKeeper implements vscode.Disposable {
                 // The reload happens inside this call, so it must not be cut
                 // at the 3 s default.
                 await hubCall(hub, 'GetAuthStatus', AUTH_RELOAD_WAIT_MS).catch(e => log.warn('GetAuthStatus failed:', e?.message));
-                while (Date.now() - t0 < AUTH_RELOAD_WAIT_MS) {
+                // Checked at least once: the call itself may use the whole wait.
+                for (let first = true; first || Date.now() - t0 < AUTH_RELOAD_WAIT_MS; first = false) {
                     const now = (await hubIdentity(hub).catch(() => '')).toLowerCase();
                     // A newer switch may have landed meanwhile; the queued
                     // reconcile handles it, a restart would not help.
