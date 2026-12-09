@@ -49,7 +49,12 @@ const RECOVERY_WINDOW_MS = 10 * 60_000;
 /** Leave the IDE's third recovery for real crashes. */
 const RPC_RESTARTS_PER_WINDOW = 2;
 const DEBOUNCE_MS = 150;
-const AUTH_RELOAD_WAIT_MS = 5_000;
+/**
+ * How long a hub gets to reload the stored account after GetAuthStatus before
+ * it is restarted. Measured 2.4 s on macOS; Windows was never measured, and a
+ * restart costs one of the IDE's three recoveries per 10 minutes.
+ */
+const AUTH_RELOAD_WAIT_MS = 8_000;
 const AUTH_RELOAD_POLL_MS = 250;
 
 export interface HubEndpoint { pid: string; port: number; csrf: string }
@@ -61,7 +66,12 @@ export interface HubEndpoint { pid: string; port: number; csrf: string }
  * it waits for the switch to finish, and the switch stops waiting for this
  * window's hub, which only that restart can move.
  */
-export const agyState = { switching: false, hostRestartPending: false };
+export const agyState = {
+    switching: false,
+    hostRestartPending: false,
+    /** What the keeper last did to this window's hub, for bug reports; never an address. */
+    lastHubAction: '',
+};
 
 interface AgyProcess { pid: string; ppid: number; args: string }
 
@@ -192,10 +202,12 @@ export class AgyHubKeeper implements vscode.Disposable {
         if (this.rpcRestarts.length < RPC_RESTARTS_PER_WINDOW) {
             this.rpcRestarts.push(now);
             log.info(`${what} — restarting hub (${this.rpcRestarts.length}/${RPC_RESTARTS_PER_WINDOW} in 10m)`);
+            agyState.lastHubAction = `${agyState.lastHubAction ? agyState.lastHubAction + '; ' : ''}Restart RPC ${this.rpcRestarts.length}/${RPC_RESTARTS_PER_WINDOW} in 10 min`;
             await hubCall(hub, 'Restart').catch(() => { /* it exits mid-reply */ });
             return true;
         }
         log.info(`${what} — recovery budget spent, restarting the extension host`);
+        agyState.lastHubAction = 'Restart budget spent, extension host restart';
         agyState.hostRestartPending = true;
         const deadline = Date.now() + 70_000;
         while (agyState.switching && Date.now() < deadline) await new Promise(r => setTimeout(r, 250));
@@ -211,26 +223,33 @@ export class AgyHubKeeper implements vscode.Disposable {
             const hub = await findOwnHub();
             if (!stored || !hub) return;
             const current = await hubIdentity(hub).catch(() => '');
-            if (!current || current.toLowerCase() === stored.toLowerCase()) return;
+            if (!current) { agyState.lastHubAction = `${reason}: hub did not answer, nothing done`; return; }
+            if (current.toLowerCase() === stored.toLowerCase()) return;
+            agyState.lastHubAction = '';
 
             // The keychain is what GetAuthStatus re-reads. Without it (no
             // macOS keychain) only a restart picks up the token file.
             const keychain = await readAgyKeychainIdentity();
             if (keychain && keychain.toLowerCase() === stored.toLowerCase()) {
                 const t0 = Date.now();
-                await hubCall(hub, 'GetAuthStatus').catch(e => log.warn('GetAuthStatus failed:', e?.message));
+                // The reload happens inside this call, so it must not be cut
+                // at the 3 s default.
+                await hubCall(hub, 'GetAuthStatus', AUTH_RELOAD_WAIT_MS).catch(e => log.warn('GetAuthStatus failed:', e?.message));
                 while (Date.now() - t0 < AUTH_RELOAD_WAIT_MS) {
                     const now = (await hubIdentity(hub).catch(() => '')).toLowerCase();
                     // A newer switch may have landed meanwhile; the queued
                     // reconcile handles it, a restart would not help.
                     if (now === stored.toLowerCase() || (now && now === readAgyIdentity().toLowerCase())) {
                         log.info(`${reason}: hub ${hub.pid} ${current} → ${stored} by GetAuthStatus in ${Date.now() - t0}ms, no restart`);
+                        agyState.lastHubAction = `GetAuthStatus reloaded the hub in ${Date.now() - t0} ms`;
                         this.onRestarted(stored);
                         return;
                     }
                     await new Promise(r => setTimeout(r, AUTH_RELOAD_POLL_MS));
                 }
                 log.warn(`${reason}: hub ${hub.pid} still on ${current} ${AUTH_RELOAD_WAIT_MS}ms after GetAuthStatus — restarting it`);
+            } else {
+                agyState.lastHubAction = `credential store ${keychain ? 'names another account' : 'unreadable'}, so no GetAuthStatus`;
             }
 
             if (await this.restart(hub, `${reason}: hub ${hub.pid} on ${current}, stored ${stored}`)) this.onRestarted(stored);

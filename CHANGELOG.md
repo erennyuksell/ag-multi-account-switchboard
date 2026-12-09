@@ -2,6 +2,17 @@
 
 All notable changes to **AG Multi-Account Switchboard** are documented here.
 
+## [Unreleased]
+
+### Fixed: Windows and Linux hubs "stayed on its account" (#21, #48, #49, #78, #81)
+
+- **Two parts of the extension restarted the same hub at once, and the switch gave up after 12 s.** On Windows and Linux the switch itself sent `GetAuthStatus` and then a `Restart` to this window's hub, while the hub keeper, woken by the same write, did the same. The second `Restart` hit a hub that was already restarting, and each one spends one of the IDE's three hub recoveries per 10 minutes. The switch then waited 4 s plus 8 s, although the IDE gives a hub 60 s to start, and on timeout wrote the previous account back, so the hub came up on the old account.
+- **Now only the hub keeper moves the hub, on every platform**, as it already did on macOS: `GetAuthStatus` first, a budgeted `Restart` if the hub has not reloaded within 8 s, an extension host restart after that. The switch only writes the account and waits up to 60 s for every window. On Windows and Linux the previous account is still written back if this window's hub has not taken the new one after those 60 s.
+- **`GetAuthStatus` is no longer cut off at 3 s.** The hub reloads the account inside that call, so the request now waits as long as the reload is allowed to take.
+- **The switch checks for this window's hub before writing anything.** If it is missing, nothing is written and nothing needs to be put back.
+- **Failure reports say what happened, without addresses or tokens:** which account the credential store and the token file name (new, previous or another), whether this window's hub restarted and which account it answers with, and what the hub keeper last did.
+- **Checked on macOS, Antigravity 2.9.0, agy 1.5.25, two windows:** the end-to-end check passed 6 of 7. A switch moved both hubs in place (same processes) in about 3 to 4 s, and concurrent switches settled on one account. The seventh check could not read the result because the IDE was quit 4 s after that switch had confirmed. Not yet run on Windows.
+
 ## [3.3.3] — 2026-11-25
 
 ### Fixed — Hubs started by agy 1.5.2 and later are found again (#22, #23, #25 to #36)
