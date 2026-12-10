@@ -87,6 +87,34 @@ export async function readKeyringRaw(): Promise<string | null> {
     }
 }
 
+/**
+ * The item for a snapshot: its value, null only when the store said it does
+ * not exist (macOS exit 44, Windows ERROR_NOT_FOUND 1168), undefined when the
+ * read failed otherwise. A restore removes the item only on null, so a read
+ * that merely failed never deletes the user's credential. secret-tool does
+ * not tell "not found" from a failure, so on Linux a miss is undefined.
+ */
+async function readKeyringForSnapshot(): Promise<string | null | undefined> {
+    switch (process.platform) {
+        case 'darwin': {
+            const r = await runWithCode('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT, '-w']);
+            if (r.code === 44) return null;
+            if (r.code !== 0) return undefined;
+            const v = r.stdout.trim();
+            return v.startsWith(KEYRING_PREFIX) ? Buffer.from(v.slice(KEYRING_PREFIX.length), 'base64').toString('utf8') : v;
+        }
+        case 'win32': {
+            const out = await runPowerShell(`${WIN_CRED_TYPE}\n$b = [AgCred]::Read('${WIN_TARGET}'); if ($b -ne $null) { [Console]::Out.Write('V' + $b) } elseif ([AgCred]::LastError -eq 1168) { [Console]::Out.Write('A') } else { exit 3 }`);
+            const v = out?.trim() ?? '';
+            return v === 'A' ? null : v.startsWith('V') ? Buffer.from(v.slice(1), 'base64').toString('utf8') : undefined;
+        }
+        case 'linux':
+            return (await run('secret-tool', ['lookup', 'service', KEYCHAIN_SERVICE, 'username', KEYCHAIN_ACCOUNT])) ?? undefined;
+        default:
+            return undefined;
+    }
+}
+
 /** Write a raw value back, e.g. to restore what readKeyringRaw returned. The secret goes over stdin, never argv. */
 export async function writeKeyringRaw(value: string): Promise<void> {
     switch (process.platform) {
@@ -154,8 +182,9 @@ public static class AgCred {
   [DllImport("advapi32.dll", EntryPoint = "CredDeleteW", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern bool CredDelete(string target, int type, int flags);
   [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
+  public static int LastError;
   public static string Read(string target) {
-    IntPtr p; if (!CredRead(target, 1, 0, out p)) return null;
+    IntPtr p; if (!CredRead(target, 1, 0, out p)) { LastError = Marshal.GetLastWin32Error(); return null; }
     try { var c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
       var b = new byte[c.CredentialBlobSize]; Marshal.Copy(c.CredentialBlob, b, 0, b.Length);
       return Convert.ToBase64String(b); } finally { CredFree(p); } }
@@ -188,6 +217,20 @@ function run(cmd: string, args: string[], stdin?: string, strict = false, stderr
             strict ? reject(new Error(`${path.basename(cmd)} exited ${code}: ${stderr.trim()}`)) : resolve(null);
         });
         p.stdin.end(stdin ?? '');
+    });
+}
+
+/** A command's exit code and stdout, for callers that must tell "not found" from a failure. */
+function runWithCode(cmd: string, args: string[]): Promise<{ code: number; stdout: string }> {
+    return new Promise(resolve => {
+        const p = spawn(cmd, args, { windowsHide: true });
+        let stdout = '';
+        const timer = setTimeout(() => p.kill(), 20_000);
+        p.stdout.on('data', d => { stdout += d; });
+        p.stderr.resume();
+        p.on('error', () => { clearTimeout(timer); resolve({ code: -1, stdout: '' }); });
+        p.on('close', code => { clearTimeout(timer); resolve({ code: code ?? -1, stdout }); });
+        p.stdin.end();
     });
 }
 
@@ -277,24 +320,36 @@ export function agyStoreMarkers(): string {
     return `${names.length ? names.join(', ') : 'no unified or keyring files'}; ${env.length ? `${env.join(', ')} set` : 'no agy storage variables set'}`;
 }
 
-export interface AgyStoreSnapshot { keyring: string | null; file: string | null }
+/**
+ * Each store's content; null when it positively did not exist, undefined
+ * (absent from the JSON) when it could not be read.
+ */
+export interface AgyStoreSnapshot { keyring?: string | null; file?: string | null }
 
 /** Both stores as they are now, to put back if a switch must be undone. */
 export async function snapshotAgyStore(): Promise<AgyStoreSnapshot> {
-    let file: string | null = null;
-    try { file = fs.readFileSync(AGY_TOKEN_FILE, 'utf8'); } catch { /* none yet */ }
-    return { keyring: await readKeyringRaw().catch(() => null), file };
+    let file: string | null | undefined;
+    try { file = fs.readFileSync(AGY_TOKEN_FILE, 'utf8'); } catch (e) {
+        file = (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : undefined;
+    }
+    return { keyring: await readKeyringForSnapshot().catch(() => undefined), file };
 }
 
-/** Put both stores back as the snapshot found them, removing what was not there. */
+/** True when the snapshot read both stores, so a restore can put them back exactly. */
+export const snapshotComplete = (snap: AgyStoreSnapshot) => snap.keyring !== undefined && snap.file !== undefined;
+
+/**
+ * Put both stores back as the snapshot found them: rewrite what was there,
+ * remove what positively was not, leave alone what could not be read.
+ */
 export async function restoreAgyStore(snap: AgyStoreSnapshot): Promise<void> {
-    if (snap.keyring !== null) await writeKeyringRaw(snap.keyring);
-    else await deleteKeyringRaw();
-    if (snap.file !== null) {
+    if (typeof snap.keyring === 'string') await writeKeyringRaw(snap.keyring);
+    else if (snap.keyring === null) await deleteKeyringRaw();
+    if (typeof snap.file === 'string') {
         const tmp = `${AGY_TOKEN_FILE}.${process.pid}.tmp`;
         fs.writeFileSync(tmp, snap.file, { mode: 0o600 });
         fs.renameSync(tmp, AGY_TOKEN_FILE);
-    } else {
+    } else if (snap.file === null) {
         fs.rmSync(AGY_TOKEN_FILE, { force: true });
     }
 }

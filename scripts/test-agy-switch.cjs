@@ -121,9 +121,12 @@ const secretStorage = {
     delete: async (k) => { secrets.delete(k); },
 };
 
+const globals = new Map();
+const globalState = { get: (k, d) => globals.has(k) ? globals.get(k) : d, update: async (k, v) => { globals.set(k, v); } };
+
 function service() {
     const s = Object.create(AccountSwitchService.prototype);
-    s.context = { secrets: secretStorage };
+    s.context = { secrets: secretStorage, globalState };
     s.switchGeneration = 0;
     s.scheduleTokenRenewal = () => {};
     s.pushUserStatusToUSS = async () => {};
@@ -148,7 +151,7 @@ async function scenario(mode, { respawnMs = 1_000, maxWaitMs = 60_000, noHub = f
     fs.writeFileSync(storeFile, storeJson(OLD));
     fs.writeFileSync(eventsFile, '');
     freshState(verify);
-    secrets.clear(); shown.length = 0; executed.length = 0;
+    secrets.clear(); globals.clear(); shown.length = 0; executed.length = 0;
     discover = discovery; discoverCalls = 0; ownPidNow = null;
     AccountSwitchService.AGY_MAX_WAIT_MS = maxWaitMs;
     AccountSwitchService.AGY_HUB_APPEAR_MS = 1_000;
@@ -256,6 +259,7 @@ test('third switch in 10 min (Restart budget spent): verification resumes after 
     assert.strictEqual(r.hubEmail, NEW);
     assert.ok(r.shown.some(m => /Switched to new@/.test(m)), JSON.stringify(r.shown));
     assert.strictEqual(r.pending, 0, 'handed-over verification consumed');
+    assert.deepStrictEqual(globals.get('agy.pendingVerifyKeys'), {}, 'key list emptied');
 });
 
 test('third switch in 10 min, hub never takes it: undone after the host restart, no second restart', async () => {
@@ -309,5 +313,37 @@ test('a write that fails half way is put back', async () => {
         assert.strictEqual(r.store, OLD, 'previous account written back');
     } finally {
         agyAuth.writeAgyToken = write;
+    }
+});
+
+test('a pending verification left by a closed window is swept once expired', async () => {
+    secrets.clear(); globals.clear();
+    secrets.set('agy.pendingVerify.closed-window', '{}');
+    secrets.set('agy.pendingVerify.live-window', '{}');
+    globals.set('agy.pendingVerifyKeys', { 'agy.pendingVerify.closed-window': Date.now() - 10 * 60_000, 'agy.pendingVerify.live-window': Date.now() });
+    await service().resumeAgySwitch();
+    assert.ok(!secrets.has('agy.pendingVerify.closed-window'), 'expired record removed');
+    assert.ok(secrets.has('agy.pendingVerify.live-window'), 'a live window keeps its own');
+});
+
+// The real restoreAgyStore, run with HOME on a temp folder. Only the token
+// file is exercised: keyring undefined keeps the real keychain untouched.
+test('restore removes only what positively was not there', () => {
+    const { execFileSync } = require('child_process');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-restore-home-'));
+    const file = path.join(home, '.gemini', 'jetski-standalone-oauth-token');
+    const run = (snap) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, 'written by the switch');
+        execFileSync(process.execPath, ['-e', `require(${JSON.stringify(path.join(OUT, 'agyAuth.js'))}).restoreAgyStore(${JSON.stringify(snap)}).catch(e => { console.error(e); process.exit(1); })`],
+            { env: { ...process.env, HOME: home, USERPROFILE: home } });
+        return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    };
+    try {
+        assert.strictEqual(run({}), 'written by the switch', 'unreadable before: left alone');
+        assert.strictEqual(run({ file: null }), null, 'absent before: removed');
+        assert.strictEqual(run({ file: 'previous' }), 'previous', 'present before: put back');
+    } finally {
+        fs.rmSync(home, { recursive: true, force: true });
     }
 });

@@ -8,8 +8,8 @@ import {
 } from '../shared/protobuf';
 import { createLogger } from '../utils/logger';
 import { tokenFingerprint } from '../utils/tokenFingerprint';
-import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore, AgyStoreSnapshot, agyStoreMarkers } from './agyAuth';
-import { agyState, describeOwnHub, findOwnHub, hubIdentity } from './agyHub';
+import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore, snapshotComplete, AgyStoreSnapshot, agyStoreMarkers } from './agyAuth';
+import { agyState, describeOwnHub, findOwnHub, hubIdentity, otherWindowHubCount } from './agyHub';
 import { isLegacyAntigravity, buildSummary } from './ideBuild';
 import { dbExec, dbGet } from '../shared/db';
 import { findLSEndpoints, loadLSCert, callLSEndpoint, invalidateLsEndpointCache, LsEndpoint } from '../utils/lsClient';
@@ -396,6 +396,8 @@ export class AccountSwitchService {
     private static readonly AGY_HUB_APPEAR_MS = 10_000;
     /** A verification left for after an extension host restart, older than this, is not resumed. */
     private static readonly AGY_PENDING_MAX_AGE_MS = 5 * 60_000;
+    /** globalState: SecretStorage keys of handed-over verifications → when written. */
+    private static readonly AGY_PENDING_KEYS = 'agy.pendingVerifyKeys';
 
     /** Every hub discovery finds, with the account it reports. */
     private async probeAgyHubs(): Promise<AgyHubStatus[]> {
@@ -436,6 +438,14 @@ export class AccountSwitchService {
         // taken everywhere, so a write that fails half way is undone too.
         const verify = process.platform !== 'darwin' || agyState.devForceVerify;
         const snapshot = await snapshotAgyStore();
+        if (verify && !snapshotComplete(snapshot)) {
+            // Without the previous content there is nothing to put back.
+            log.warn(`agy: cannot read the credential store or token file on ${buildSummary()} — nothing written`);
+            this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
+                `The current sign-in could not be read, so the account was not written.\n\n`
+                + `credential store: ${storeShape(snapshot.keyring)}\ntoken file: ${storeShape(snapshot.file)}`);
+            return { confirmed: false };
+        }
         let ownBefore = await findOwnHub();
         if (verify && !ownBefore) {
             // A window that has just opened may still be starting its hub.
@@ -507,8 +517,11 @@ export class AccountSwitchService {
         };
         // Where unverified (macOS) an empty discovery means hubs are
         // restarting; this window's hub alone confirms only if no other
-        // window had a hub to move.
-        const ownOnly = before.every(h => h.ep.pid === c.ownPidBefore);
+        // window has a hub to move, by discovery before the switch and by
+        // the process list (discovery may have been empty then too).
+        let ownOnly: boolean | undefined;
+        const isOwnOnly = async () => ownOnly ??=
+            before.every(h => h.ep.pid === c.ownPidBefore) && (await otherWindowHubCount()) === 0;
         const maxWait = agyState.devFailSwitch ? 15_000 : AccountSwitchService.AGY_MAX_WAIT_MS;
         const cap = maxWait + (verify && !agyState.devFailSwitch ? AccountSwitchService.AGY_ANSWER_GRACE_MS : 0);
         let ownStable = 0;
@@ -550,7 +563,7 @@ export class AccountSwitchService {
             const deferOwn = agyState.hostRestartPending;
             const relevant = deferOwn ? hubs.filter(h => h.ep.pid !== c.ownPidBefore) : hubs;
             if (relevant.length > 0 && relevant.every(h => h.email === target)) return { kind: 'confirmed', hubs };
-            if (relevant.length === 0 && ownOnly) {
+            if (relevant.length === 0 && await isOwnOnly()) {
                 if (deferOwn) return { kind: 'confirmed', hubs, reloading: true };
                 // Discovery can come back empty while this window's hub
                 // answers directly. Confirm on its own answer, held a moment.
@@ -620,10 +633,16 @@ export class AccountSwitchService {
      */
     private pendingAgyKey(): string { return `agy.pendingVerify.${vscode.env.sessionId}`; }
 
-    /** In SecretStorage: the snapshot holds the previous account's tokens. */
+    /**
+     * In SecretStorage: the snapshot holds the previous account's tokens. The
+     * key is also listed in globalState, so a record whose window never came
+     * back (closed mid-restart) is swept by the next window that activates.
+     */
     private async savePendingAgy(c: AgyFinish): Promise<boolean> {
         const rec: PendingAgyVerify = { target: c.target, email: c.email, stored: c.stored, snapshot: c.snapshot, at: Date.now() };
         try {
+            const keys = this.context.globalState.get<Record<string, number>>(AccountSwitchService.AGY_PENDING_KEYS, {});
+            await this.context.globalState.update(AccountSwitchService.AGY_PENDING_KEYS, { ...keys, [this.pendingAgyKey()]: rec.at });
             await this.context.secrets.store(this.pendingAgyKey(), JSON.stringify(rec));
             return true;
         } catch (e) {
@@ -638,6 +657,16 @@ export class AccountSwitchService {
      */
     async resumeAgySwitch(): Promise<void> {
         const key = this.pendingAgyKey();
+        // Drop this window's entry and every expired one from other windows.
+        const keys = this.context.globalState.get<Record<string, number>>(AccountSwitchService.AGY_PENDING_KEYS, {});
+        const keep: Record<string, number> = {};
+        for (const [k, at] of Object.entries(keys)) {
+            if (k !== key && Date.now() - at <= AccountSwitchService.AGY_PENDING_MAX_AGE_MS) keep[k] = at;
+            else if (k !== key) await Promise.resolve(this.context.secrets.delete(k)).catch(() => { /* gone */ });
+        }
+        if (Object.keys(keep).length !== Object.keys(keys).length) {
+            await Promise.resolve(this.context.globalState.update(AccountSwitchService.AGY_PENDING_KEYS, keep)).catch(() => { /* retried next time */ });
+        }
         const raw = await Promise.resolve(this.context.secrets.get(key)).catch(() => undefined);
         if (!raw) return;
         await Promise.resolve(this.context.secrets.delete(key)).catch(() => { /* read once either way */ });
@@ -1457,7 +1486,8 @@ function delay(ms: number): Promise<void> {
  * too large for Windows Credential Manager is kept, so whether the stored
  * value carries a token tells the two layouts apart. No value is included.
  */
-function storeShape(raw: string | null): string {
+function storeShape(raw: string | null | undefined): string {
+    if (raw === undefined) return 'unreadable';
     if (raw === null) return 'absent';
     let v: unknown;
     try { v = JSON.parse(raw); } catch { return `not JSON, ${Buffer.byteLength(raw)} bytes`; }

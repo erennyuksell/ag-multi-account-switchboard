@@ -121,6 +121,15 @@ export async function findOwnHub(): Promise<HubEndpoint | null> {
 }
 
 /**
+ * Hubs of other windows, from the process list: discovery can miss a hub
+ * that is restarting, the process list still shows it or its manager.
+ * Orphans (parent 1) belong to no window and are not counted.
+ */
+export async function otherWindowHubCount(): Promise<number> {
+    return (await listAgyProcesses()).filter(p => hubPortOf(p.args) && p.ppid !== process.pid && p.ppid !== 1).length;
+}
+
+/**
  * Why findOwnHub came back empty, for bug reports. Holds no secret: only
  * counts and whether each piece findOwnHub needs was there.
  */
