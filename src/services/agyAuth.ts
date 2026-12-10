@@ -243,6 +243,20 @@ export async function writeAgyToken(opts: {
     fs.renameSync(tmp, AGY_TOKEN_FILE);
 }
 
+/**
+ * agy 1.5.28 has a second sign-in slot, used while a flag file
+ * ~/.gemini/<name>-unified-session exists; only a sign-in with
+ * AGY_UNIFIED_LOGIN=1/on/true writes that flag. A hub on that slot does not
+ * read what writeAgyToken writes, so reports name which such files and
+ * variables exist. File names and set/unset only, no contents.
+ */
+export function agyStoreMarkers(): string {
+    let names: string[] = [];
+    try { names = fs.readdirSync(path.join(os.homedir(), '.gemini')).filter(n => /unified|keyring/i.test(n)); } catch { /* no folder */ }
+    const env = ['AGY_UNIFIED_LOGIN', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'].filter(k => process.env[k] !== undefined);
+    return `${names.length ? names.join(', ') : 'no unified or keyring files'}; ${env.length ? `${env.join(', ')} set` : 'no agy storage variables set'}`;
+}
+
 export interface AgyStoreSnapshot { keyring: string | null; file: string | null }
 
 /** Both stores as they are now, to put back if a switch must be undone. */

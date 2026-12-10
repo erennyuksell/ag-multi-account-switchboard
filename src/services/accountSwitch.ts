@@ -8,7 +8,7 @@ import {
 } from '../shared/protobuf';
 import { createLogger } from '../utils/logger';
 import { tokenFingerprint } from '../utils/tokenFingerprint';
-import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore, AgyStoreSnapshot } from './agyAuth';
+import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore, AgyStoreSnapshot, agyStoreMarkers } from './agyAuth';
 import { agyState, describeOwnHub, findOwnHub, hubIdentity } from './agyHub';
 import { isLegacyAntigravity, buildSummary } from './ideBuild';
 import { dbExec, dbGet } from '../shared/db';
@@ -535,6 +535,7 @@ export class AccountSwitchService {
             `token file: ${rel(readAgyIdentity())}`,
             `this window's hub: ${own ? `${own.pid === ownPidBefore ? 'same process' : 'restarted'}, answers with ${rel(ownNow)}` : 'not running'}`,
             `last hub action: ${agyState.lastHubAction || 'none'}`,
+            `agy sign-in slots: ${agyStoreMarkers()}`,
             ...(snapshot ? [`credential store before the switch: ${storeShape(snapshot.keyring)}`,
                 `token file before the switch: ${storeShape(snapshot.file)}`] : []),
         ].join('\n');
