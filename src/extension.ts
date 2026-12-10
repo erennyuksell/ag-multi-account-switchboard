@@ -53,6 +53,9 @@ export async function activate(context: vscode.ExtensionContext) {
         keeper = new AgyHubKeeper(email => quotaManager.onIdentityChanged(email));
         keeper.start();
         context.subscriptions.push(keeper);
+        // A switch whose verification an extension host restart interrupted.
+        void quotaManager.getSwitchService().resumeAgySwitch()
+            .catch(e => log.warn('agy: resuming the switch failed:', (e as Error)?.message));
         log.info('Antigravity 2.6 hub mode');
     }
 

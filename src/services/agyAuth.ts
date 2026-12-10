@@ -120,6 +120,22 @@ export function writeKeychainJson(value: Record<string, unknown>): Promise<void>
     return writeKeyringRaw(JSON.stringify(value));
 }
 
+/** Remove the item, e.g. when a switch created it and is undone. Absent is not an error. */
+export async function deleteKeyringRaw(): Promise<void> {
+    switch (process.platform) {
+        case 'darwin':
+            // Exit 44 is "not found": nothing to remove.
+            await run('/usr/bin/security', ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+            return;
+        case 'win32':
+            await runPowerShell(`${WIN_CRED_TYPE}\n[AgCred]::Delete('${WIN_TARGET}')`, undefined, true);
+            return;
+        case 'linux':
+            await run('secret-tool', ['clear', 'service', KEYCHAIN_SERVICE, 'username', KEYCHAIN_ACCOUNT]);
+            return;
+    }
+}
+
 const WIN_TARGET = `${KEYCHAIN_SERVICE}:${KEYCHAIN_ACCOUNT}`;
 
 /** CredReadW / CredWriteW, as go-keyring's wincred backend calls them (generic, persist local machine). */
@@ -135,6 +151,8 @@ public static class AgCred {
   static extern bool CredRead(string target, int type, int flags, out IntPtr cred);
   [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern bool CredWrite(ref CREDENTIAL cred, int flags);
+  [DllImport("advapi32.dll", EntryPoint = "CredDeleteW", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CredDelete(string target, int type, int flags);
   [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
   public static string Read(string target) {
     IntPtr p; if (!CredRead(target, 1, 0, out p)) return null;
@@ -147,6 +165,8 @@ public static class AgCred {
     try { Marshal.Copy(blob, 0, c.CredentialBlob, blob.Length);
       if (!CredWrite(ref c, 0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
     finally { Marshal.FreeHGlobal(c.CredentialBlob); } }
+  public static void Delete(string target) {
+    if (!CredDelete(target, 1, 0) && Marshal.GetLastWin32Error() != 1168) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
 }
 "@`;
 
@@ -266,11 +286,15 @@ export async function snapshotAgyStore(): Promise<AgyStoreSnapshot> {
     return { keyring: await readKeyringRaw().catch(() => null), file };
 }
 
+/** Put both stores back as the snapshot found them, removing what was not there. */
 export async function restoreAgyStore(snap: AgyStoreSnapshot): Promise<void> {
     if (snap.keyring !== null) await writeKeyringRaw(snap.keyring);
+    else await deleteKeyringRaw();
     if (snap.file !== null) {
         const tmp = `${AGY_TOKEN_FILE}.${process.pid}.tmp`;
         fs.writeFileSync(tmp, snap.file, { mode: 0o600 });
         fs.renameSync(tmp, AGY_TOKEN_FILE);
+    } else {
+        fs.rmSync(AGY_TOKEN_FILE, { force: true });
     }
 }

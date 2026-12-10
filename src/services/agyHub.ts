@@ -64,7 +64,9 @@ export interface HubEndpoint { pid: string; port: number; csrf: string }
  * When the keeper has to fall back to restarting the extension host, doing it
  * mid-switch killed the switch that caused it ("Channel has been closed"), so
  * it waits for the switch to finish, and the switch stops waiting for this
- * window's hub, which only that restart can move.
+ * window's hub, which only that restart can move. Where the store layout is
+ * verified, the switch hands its verification to the next activation
+ * (AccountSwitchService.resumeAgySwitch) instead.
  */
 export const agyState = {
     switching: false,
@@ -78,6 +80,16 @@ export const agyState = {
     /** Dev control only: never confirm, to exercise the timeout, rollback and report. */
     devFailSwitch: false,
 };
+
+/**
+ * Add to agyState.lastHubAction, keeping the last few entries. Appended
+ * rather than replaced: a queued reconcile that finds the hub mid-restart
+ * must not hide the Restart that preceded it. switchAgy clears it per switch.
+ */
+export function noteHubAction(what: string): void {
+    const kept = agyState.lastHubAction ? agyState.lastHubAction.split('; ') : [];
+    agyState.lastHubAction = [...kept, what].slice(-4).join('; ');
+}
 
 interface AgyProcess { pid: string; ppid: number; args: string }
 
@@ -208,12 +220,12 @@ export class AgyHubKeeper implements vscode.Disposable {
         if (this.rpcRestarts.length < RPC_RESTARTS_PER_WINDOW) {
             this.rpcRestarts.push(now);
             log.info(`${what} — restarting hub (${this.rpcRestarts.length}/${RPC_RESTARTS_PER_WINDOW} in 10m)`);
-            agyState.lastHubAction = `${agyState.lastHubAction ? agyState.lastHubAction + '; ' : ''}Restart RPC ${this.rpcRestarts.length}/${RPC_RESTARTS_PER_WINDOW} in 10 min`;
+            noteHubAction(`Restart RPC ${this.rpcRestarts.length}/${RPC_RESTARTS_PER_WINDOW} in 10 min`);
             await hubCall(hub, 'Restart').catch(() => { /* it exits mid-reply */ });
             return true;
         }
         log.info(`${what} — recovery budget spent, restarting the extension host`);
-        agyState.lastHubAction = 'Restart budget spent, extension host restart';
+        noteHubAction('Restart budget spent, extension host restart');
         agyState.hostRestartPending = true;
         const deadline = Date.now() + 70_000;
         while (agyState.switching && Date.now() < deadline) await new Promise(r => setTimeout(r, 250));
@@ -229,9 +241,8 @@ export class AgyHubKeeper implements vscode.Disposable {
             const hub = await findOwnHub();
             if (!stored || !hub) return;
             const current = await hubIdentity(hub).catch(() => '');
-            if (!current) { agyState.lastHubAction = `${reason}: hub did not answer, nothing done`; return; }
+            if (!current) { noteHubAction(`${reason}: hub did not answer, nothing done`); return; }
             if (current.toLowerCase() === stored.toLowerCase()) return;
-            agyState.lastHubAction = '';
 
             // The keychain is what GetAuthStatus re-reads. Without it (no
             // macOS keychain) only a restart picks up the token file.
@@ -248,7 +259,7 @@ export class AgyHubKeeper implements vscode.Disposable {
                     // reconcile handles it, a restart would not help.
                     if (now === stored.toLowerCase() || (now && now === readAgyIdentity().toLowerCase())) {
                         log.info(`${reason}: hub ${hub.pid} ${current} → ${stored} by GetAuthStatus in ${Date.now() - t0}ms, no restart`);
-                        agyState.lastHubAction = `GetAuthStatus reloaded the hub in ${Date.now() - t0} ms`;
+                        noteHubAction(`GetAuthStatus reloaded the hub in ${Date.now() - t0} ms`);
                         this.onRestarted(stored);
                         return;
                     }
@@ -256,7 +267,7 @@ export class AgyHubKeeper implements vscode.Disposable {
                 }
                 log.warn(`${reason}: hub ${hub.pid} still on ${current} ${AUTH_RELOAD_WAIT_MS}ms after GetAuthStatus — restarting it`);
             } else {
-                agyState.lastHubAction = `credential store ${keychain ? 'names another account' : 'unreadable'}, so no GetAuthStatus`;
+                noteHubAction(`credential store ${keychain ? 'names another account' : 'unreadable'}, so no GetAuthStatus`);
             }
 
             if (await this.restart(hub, `${reason}: hub ${hub.pid} on ${current}, stored ${stored}`)) this.onRestarted(stored);
