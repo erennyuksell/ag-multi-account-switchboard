@@ -157,7 +157,7 @@ export class DevControl implements vscode.Disposable {
         try {
             switch (cmd.action) {
                 case 'ping':
-                    result = { workspace: this.workspaceName(), build: this.buildStamp(), activatedAt: this.activatedAt, sessionId: vscode.env.sessionId };
+                    result = { workspace: this.workspaceName(), build: this.buildStamp(), activatedAt: this.activatedAt };
                     break;
                 case 'state':
                     result = await this.state();

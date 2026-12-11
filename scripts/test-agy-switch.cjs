@@ -121,12 +121,18 @@ const secretStorage = {
     delete: async (k) => { secrets.delete(k); },
 };
 
+const memento = (m) => ({ get: (k, d) => m.has(k) ? m.get(k) : d, update: async (k, v) => { v === undefined ? m.delete(k) : m.set(k, v); } });
 const globals = new Map();
-const globalState = { get: (k, d) => globals.has(k) ? globals.get(k) : d, update: async (k, v) => { globals.set(k, v); } };
+const globalState = memento(globals);
+// workspaceState of the window under test, and of a second window.
+const thisWindow = new Map();
+const otherWindow = new Map();
+// Store lock in the temp folder, not ~/.gemini.
+agyAuth.AGY_STORE_LOCK.dir = path.join(dir, 'store.lock');
 
-function service() {
+function service(windowState = thisWindow) {
     const s = Object.create(AccountSwitchService.prototype);
-    s.context = { secrets: secretStorage, globalState };
+    s.context = { secrets: secretStorage, globalState, workspaceState: memento(windowState) };
     s.switchGeneration = 0;
     s.scheduleTokenRenewal = () => {};
     s.pushUserStatusToUSS = async () => {};
@@ -151,7 +157,7 @@ async function scenario(mode, { respawnMs = 1_000, maxWaitMs = 60_000, noHub = f
     fs.writeFileSync(storeFile, storeJson(OLD));
     fs.writeFileSync(eventsFile, '');
     freshState(verify);
-    secrets.clear(); globals.clear(); shown.length = 0; executed.length = 0;
+    secrets.clear(); globals.clear(); thisWindow.clear(); otherWindow.clear(); shown.length = 0; executed.length = 0;
     discover = discovery; discoverCalls = 0; ownPidNow = null;
     AccountSwitchService.AGY_MAX_WAIT_MS = maxWaitMs;
     AccountSwitchService.AGY_HUB_APPEAR_MS = 1_000;
@@ -172,6 +178,8 @@ async function scenario(mode, { respawnMs = 1_000, maxWaitMs = 60_000, noHub = f
             startHub(mode, respawnMs);
             ownPidNow = (await waitForHub()).pid;
             keeper = new agyHub.AgyHubKeeper(() => {});
+            // Another window activating meanwhile must not take this window's record.
+            await service(otherWindow).resumeAgySwitch();
             await service().resumeAgySwitch();
         })();
     };
@@ -260,6 +268,7 @@ test('third switch in 10 min (Restart budget spent): verification resumes after 
     assert.ok(r.shown.some(m => /Switched to new@/.test(m)), JSON.stringify(r.shown));
     assert.strictEqual(r.pending, 0, 'handed-over verification consumed');
     assert.deepStrictEqual(globals.get('agy.pendingVerifyKeys'), {}, 'key list emptied');
+    assert.strictEqual(thisWindow.size, 0, 'window id cleared');
 });
 
 test('third switch in 10 min, hub never takes it: undone after the host restart, no second restart', async () => {
@@ -318,6 +327,7 @@ test('a write that fails half way is put back', async () => {
 
 test('a pending verification left by a closed window is swept once expired', async () => {
     secrets.clear(); globals.clear();
+    thisWindow.clear();
     secrets.set('agy.pendingVerify.closed-window', '{}');
     secrets.set('agy.pendingVerify.live-window', '{}');
     globals.set('agy.pendingVerifyKeys', { 'agy.pendingVerify.closed-window': Date.now() - 10 * 60_000, 'agy.pendingVerify.live-window': Date.now() });
@@ -345,5 +355,89 @@ test('restore removes only what positively was not there', () => {
         assert.strictEqual(run({ file: 'previous' }), 'previous', 'present before: put back');
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
+    }
+});
+
+test('undo waits for another window holding the store lock, then sees its switch', async () => {
+    const r = await scenario('never', { maxWaitMs: 15_000, tweak: (s) => {
+        const diag = s.agyDiagnosis;
+        s.agyDiagnosis = async function (...a) {
+            const d = await diag.apply(this, a);
+            // Another window is mid-write: it holds the lock and lands THIRD a second later.
+            let release;
+            const held = agyAuth.withAgyStoreLock(() => new Promise(r => { release = r; }));
+            await sleep(50);
+            setTimeout(() => { fs.writeFileSync(storeFile, storeJson(THIRD)); release(); }, 1_000);
+            void held;
+            return d;
+        };
+    } });
+    assert.strictEqual(r.result.superseded, true, JSON.stringify(r));
+    assert.strictEqual(r.store, THIRD);
+});
+
+test('store lock: serialises holders, takes over a stale one', async () => {
+    const order = [];
+    const a = agyAuth.withAgyStoreLock(async () => { order.push('a+'); await sleep(300); order.push('a-'); });
+    await sleep(20);
+    const b = agyAuth.withAgyStoreLock(async () => { order.push('b+'); order.push('b-'); });
+    await Promise.all([a, b]);
+    assert.deepStrictEqual(order, ['a+', 'a-', 'b+', 'b-']);
+    // A holder that died: the directory stays, older than staleMs.
+    fs.mkdirSync(agyAuth.AGY_STORE_LOCK.dir);
+    const old = (Date.now() - 120_000) / 1000;
+    fs.utimesSync(agyAuth.AGY_STORE_LOCK.dir, old, old);
+    assert.strictEqual(await agyAuth.withAgyStoreLock(async () => 'taken'), 'taken');
+    assert.ok(!fs.existsSync(agyAuth.AGY_STORE_LOCK.dir), 'released');
+});
+
+// The real snapshot code under another platform's tools, in a child process
+// with HOME on a temp folder and a fake tool first on PATH. The real
+// keychain is never touched.
+function snapshotAs(platform, tool, script) {
+    const { execFileSync } = require('child_process');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-snap-'));
+    const bin = path.join(home, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    try {
+        const out = execFileSync(process.execPath, ['-e', `
+            Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });
+            const a = require(${JSON.stringify(path.join(OUT, 'agyAuth.js'))});
+            a.snapshotAgyStore().then(s => console.log(JSON.stringify({ keyring: s.keyring === undefined ? 'UNREAD' : s.keyring, complete: a.snapshotComplete(s) })));`],
+            { env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` } });
+        return JSON.parse(out.toString());
+    } finally {
+        fs.rmSync(home, { recursive: true, force: true });
+    }
+}
+
+test('Linux snapshot: absent only when secret-tool search finds nothing', () => {
+    // lookup misses (exit 1) in both; search: empty success vs error.
+    assert.deepStrictEqual(snapshotAs('linux', 'secret-tool', 'case "$1" in lookup) exit 1;; search) exit 0;; esac'),
+        { keyring: null, complete: true });
+    assert.deepStrictEqual(snapshotAs('linux', 'secret-tool', 'case "$1" in lookup) exit 1;; search) echo "Cannot autolaunch D-Bus" >&2; exit 1;; esac'),
+        { keyring: 'UNREAD', complete: false });
+    assert.deepStrictEqual(snapshotAs('linux', 'secret-tool', 'case "$1" in lookup) printf "{}";; esac'),
+        { keyring: '{}', complete: true });
+});
+
+test('Windows snapshot: a failed CredRead is unread, not absent (real script under pwsh)', { skip: !require('fs').existsSync('/opt/homebrew/bin/pwsh') && 'pwsh not installed' }, () => {
+    // The real PowerShell script and AgCred type; advapi32 is not there on macOS, so the call fails.
+    const r = snapshotAs('win32', 'powershell.exe', 'exec pwsh "$@"');
+    assert.deepStrictEqual(r, { keyring: 'UNREAD', complete: false });
+});
+
+test('verified switch writes nothing when the current sign-in cannot be read', async () => {
+    const snap = agyAuth.snapshotAgyStore;
+    agyAuth.snapshotAgyStore = async () => ({ keyring: undefined, file: storeJson(OLD) });
+    try {
+        const r = await scenario('reload');
+        assert.strictEqual(r.result.confirmed, false);
+        assert.strictEqual(r.store, OLD, 'nothing written');
+        assert.match(r.report, /could not be read, so the account was not written/);
+        assert.match(r.report, /credential store: unreadable/);
+    } finally {
+        agyAuth.snapshotAgyStore = snap;
     }
 });

@@ -91,8 +91,8 @@ export async function readKeyringRaw(): Promise<string | null> {
  * The item for a snapshot: its value, null only when the store said it does
  * not exist (macOS exit 44, Windows ERROR_NOT_FOUND 1168), undefined when the
  * read failed otherwise. A restore removes the item only on null, so a read
- * that merely failed never deletes the user's credential. secret-tool does
- * not tell "not found" from a failure, so on Linux a miss is undefined.
+ * that merely failed never deletes the user's credential. On Linux "not
+ * found" is an empty `secret-tool search`.
  */
 async function readKeyringForSnapshot(): Promise<string | null | undefined> {
     switch (process.platform) {
@@ -108,8 +108,15 @@ async function readKeyringForSnapshot(): Promise<string | null | undefined> {
             const v = out?.trim() ?? '';
             return v === 'A' ? null : v.startsWith('V') ? Buffer.from(v.slice(1), 'base64').toString('utf8') : undefined;
         }
-        case 'linux':
-            return (await run('secret-tool', ['lookup', 'service', KEYCHAIN_SERVICE, 'username', KEYCHAIN_ACCOUNT])) ?? undefined;
+        case 'linux': {
+            const v = await run('secret-tool', ['lookup', 'service', KEYCHAIN_SERVICE, 'username', KEYCHAIN_ACCOUNT]);
+            if (v !== null) return v;
+            // lookup exits 1 both when nothing matches and on a service
+            // error; search exits 0 with no output only when nothing matches
+            // (libsecret tool/secret-tool.c).
+            const r = await runWithCode('secret-tool', ['search', 'service', KEYCHAIN_SERVICE, 'username', KEYCHAIN_ACCOUNT]);
+            return r.code === 0 && !r.stdout.trim() ? null : undefined;
+        }
         default:
             return undefined;
     }
@@ -318,6 +325,36 @@ export function agyStoreMarkers(): string {
     try { names = fs.readdirSync(path.join(os.homedir(), '.gemini')).filter(n => /unified|keyring/i.test(n)); } catch { /* no folder */ }
     const env = ['AGY_UNIFIED_LOGIN', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'].filter(k => process.env[k] !== undefined);
     return `${names.length ? names.join(', ') : 'no unified or keyring files'}; ${env.length ? `${env.join(', ')} set` : 'no agy storage variables set'}`;
+}
+
+/**
+ * Serialises writes to the stores across windows: each window's extension
+ * host takes this before writing or undoing, and re-reads under it. mkdir is
+ * atomic on every platform. A holder that died leaves the directory behind;
+ * it is taken over once older than staleMs, longer than any write here
+ * (two credential store calls, 20 s each at most).
+ */
+export const AGY_STORE_LOCK = {
+    dir: path.join(os.homedir(), '.gemini', '.ag-switchboard-store.lock'),
+    staleMs: 60_000,
+    waitMs: 45_000,
+};
+
+export async function withAgyStoreLock<T>(fn: () => Promise<T>): Promise<T> {
+    const { dir, staleMs, waitMs } = AGY_STORE_LOCK;
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    const t0 = Date.now();
+    for (;;) {
+        try { fs.mkdirSync(dir); break; } catch (e) {
+            if ((e as NodeJS.ErrnoException)?.code !== 'EEXIST') throw e;
+        }
+        let age = 0;
+        try { age = Date.now() - fs.statSync(dir).mtimeMs; } catch { continue; /* released meanwhile */ }
+        if (age > staleMs) { try { fs.rmdirSync(dir); } catch { /* another window took it over */ } continue; }
+        if (Date.now() - t0 > waitMs) throw new Error('another window is still writing the account');
+        await new Promise(r => setTimeout(r, 100));
+    }
+    try { return await fn(); } finally { try { fs.rmdirSync(dir); } catch { /* already gone */ } }
 }
 
 /**

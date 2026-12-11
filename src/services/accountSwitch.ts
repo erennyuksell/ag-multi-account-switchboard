@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as crypto from 'crypto';
 import { GoogleAuthService } from './googleAuth';
 import { SwitchAccountOptions, USSApi } from '../types';
 import { getUSS } from '../utils/uss';
@@ -8,7 +9,7 @@ import {
 } from '../shared/protobuf';
 import { createLogger } from '../utils/logger';
 import { tokenFingerprint } from '../utils/tokenFingerprint';
-import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore, snapshotComplete, AgyStoreSnapshot, agyStoreMarkers } from './agyAuth';
+import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore, snapshotComplete, withAgyStoreLock, AgyStoreSnapshot, agyStoreMarkers } from './agyAuth';
 import { agyState, describeOwnHub, findOwnHub, hubIdentity, otherWindowHubCount } from './agyHub';
 import { isLegacyAntigravity, buildSummary } from './ideBuild';
 import { dbExec, dbGet } from '../shared/db';
@@ -471,13 +472,15 @@ export class AccountSwitchService {
         const ctx: AgyFinish = { target, email, stored, snapshot, verify, ownPidBefore: ownBefore?.pid, generation, start, uss };
         let outcome: AgyWait;
         try {
-            try {
-                await writeAgyToken({ email, accessToken, refreshToken, expiryTimestamp });
-            } catch (e) {
-                log.error('agy: writing the account failed, putting the previous one back:', (e as Error)?.message);
-                await restoreAgyStore(snapshot).catch(err => log.error('agy: restore failed:', err?.message));
-                throw e;
-            }
+            await withAgyStoreLock(async () => {
+                try {
+                    await writeAgyToken({ email, accessToken, refreshToken, expiryTimestamp });
+                } catch (e) {
+                    log.error('agy: writing the account failed, putting the previous one back:', (e as Error)?.message);
+                    await restoreAgyStore(snapshot).catch(err => log.error('agy: restore failed:', err?.message));
+                    throw e;
+                }
+            });
             log.info(`agy: stored ${email} (was ${stored || 'none'}); hubs [${before.map(h => h.email).join(', ')}]`);
 
             // Keep USS in step for anything in the IDE still reading it. The hubs
@@ -600,19 +603,23 @@ export class AccountSwitchService {
             const own = await findOwnHub();
             const now = own ? (await hubIdentity(own).catch(() => '')).toLowerCase() : '';
             if (now !== c.target) {
-                // Checked again right before the undo, after the slow
+                // Checked again under the store lock, after the slow
                 // diagnosis: a newer switch, from this window or another, owns
                 // the store now and must not be overwritten. Every writer
                 // writes the token file, so it names the newest switch; an
                 // unreadable credential store is ours to undo.
-                const keyring = (await readAgyKeychainIdentity().catch(() => '')).toLowerCase();
-                if (c.generation !== this.switchGeneration || readAgyIdentity().toLowerCase() !== c.target
-                    || (keyring && keyring !== c.target)) {
+                const undone = await withAgyStoreLock(async () => {
+                    const keyring = (await readAgyKeychainIdentity().catch(() => '')).toLowerCase();
+                    if (c.generation !== this.switchGeneration || readAgyIdentity().toLowerCase() !== c.target
+                        || (keyring && keyring !== c.target)) return false;
+                    log.warn(`agy: this window's hub is on ${now || '(no answer)'} — restoring the previous account`);
+                    await restoreAgyStore(c.snapshot).catch(e => log.error('agy: restore failed:', e?.message));
+                    return true;
+                }).catch(e => { log.error('agy: undo skipped:', e?.message); return false; });
+                if (!undone) {
                     log.info(`agy: a newer switch owns the store; not undoing ${c.email}`);
                     return { confirmed: false, superseded: true };
                 }
-                log.warn(`agy: this window's hub is on ${now || '(no answer)'} — restoring the previous account`);
-                await restoreAgyStore(c.snapshot).catch(e => log.error('agy: restore failed:', e?.message));
                 this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
                     `This window's hub did not take the account within ${seconds} s of it being written to the credential store.\n\n${diagnosis}`);
                 return { confirmed: false };
@@ -628,10 +635,15 @@ export class AccountSwitchService {
     }
 
     /**
-     * Key of this window's handed-over verification. The window's session id
-     * outlives an extension host restart; other windows have their own.
+     * Where this window's handed-over verification is found again. Not
+     * vscode.env.sessionId: with telemetry unsupported the IDE answers every
+     * window with the constant "someValue.sessionId" (NullTelemetryService in
+     * the workbench). workspaceState is this window's own (one window per
+     * folder or empty window) and outlives an extension host restart; it
+     * holds only a random id, the record itself is in SecretStorage.
      */
-    private pendingAgyKey(): string { return `agy.pendingVerify.${vscode.env.sessionId}`; }
+    private static readonly AGY_PENDING_ID = 'agy.pendingVerifyId';
+    private static pendingAgyKey(id: string): string { return `agy.pendingVerify.${id}`; }
 
     /**
      * In SecretStorage: the snapshot holds the previous account's tokens. The
@@ -640,10 +652,12 @@ export class AccountSwitchService {
      */
     private async savePendingAgy(c: AgyFinish): Promise<boolean> {
         const rec: PendingAgyVerify = { target: c.target, email: c.email, stored: c.stored, snapshot: c.snapshot, at: Date.now() };
+        const key = AccountSwitchService.pendingAgyKey(crypto.randomUUID());
         try {
             const keys = this.context.globalState.get<Record<string, number>>(AccountSwitchService.AGY_PENDING_KEYS, {});
-            await this.context.globalState.update(AccountSwitchService.AGY_PENDING_KEYS, { ...keys, [this.pendingAgyKey()]: rec.at });
-            await this.context.secrets.store(this.pendingAgyKey(), JSON.stringify(rec));
+            await this.context.globalState.update(AccountSwitchService.AGY_PENDING_KEYS, { ...keys, [key]: rec.at });
+            await this.context.secrets.store(key, JSON.stringify(rec));
+            await this.context.workspaceState.update(AccountSwitchService.AGY_PENDING_ID, key);
             return true;
         } catch (e) {
             log.warn('agy: cannot keep the verification across the restart:', (e as Error)?.message);
@@ -656,7 +670,8 @@ export class AccountSwitchService {
      * verifying that switch on the new hub, then confirm or undo it. Once.
      */
     async resumeAgySwitch(): Promise<void> {
-        const key = this.pendingAgyKey();
+        const key = this.context.workspaceState.get<string>(AccountSwitchService.AGY_PENDING_ID) ?? '';
+        if (key) await Promise.resolve(this.context.workspaceState.update(AccountSwitchService.AGY_PENDING_ID, undefined)).catch(() => { /* swept later */ });
         // Drop this window's entry and every expired one from other windows.
         const keys = this.context.globalState.get<Record<string, number>>(AccountSwitchService.AGY_PENDING_KEYS, {});
         const keep: Record<string, number> = {};
@@ -667,6 +682,7 @@ export class AccountSwitchService {
         if (Object.keys(keep).length !== Object.keys(keys).length) {
             await Promise.resolve(this.context.globalState.update(AccountSwitchService.AGY_PENDING_KEYS, keep)).catch(() => { /* retried next time */ });
         }
+        if (!key) return;
         const raw = await Promise.resolve(this.context.secrets.get(key)).catch(() => undefined);
         if (!raw) return;
         await Promise.resolve(this.context.secrets.delete(key)).catch(() => { /* read once either way */ });
