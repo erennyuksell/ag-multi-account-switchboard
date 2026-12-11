@@ -2,7 +2,7 @@
 
 All notable changes to **AG Multi-Account Switchboard** are documented here.
 
-## [Unreleased]
+## [3.3.4] — 2026-12-11
 
 ### Fixed: Windows and Linux hubs "stayed on its account" (#21, #48, #49, #78, #81)
 
@@ -11,6 +11,10 @@ All notable changes to **AG Multi-Account Switchboard** are documented here.
 - **`GetAuthStatus` is no longer cut off at 3 s.** The hub reloads the account inside that call, so the request now waits as long as the reload is allowed to take.
 - **The switch checks for this window's hub before writing anything.** If it is missing, nothing is written and nothing needs to be put back.
 - **Failure reports say what happened, without addresses or tokens:** which account the credential store and the token file name (new, previous or another), whether this window's hub restarted and which account it answers with, what the hub keeper last did, and the layout of both stores before the switch (with or without a token, size). agy 1.5.4 changed how a sign-in too large for Windows Credential Manager is stored; the layout line tells whether that is involved.
+- **A switch is undone only on an answer, never on silence.** After the 60 s wait a hub that is still restarting gets 30 s more. When the hub keeper has to restart the extension host, the switch hands its check to the restarted host of the same window, which confirms or undoes it once that window's hub answers.
+- **Two windows no longer overwrite each other's switch.** Reading the previous account, writing the new one and writing the previous one back all run under one lock in `~/.gemini`, and the undo is skipped when a newer switch has already written its own account.
+- **A store that could not be read is never deleted.** The undo deletes only a store that was positively empty before the switch; on Windows and Linux a store that could not be read stops the switch before anything is written.
+- **Checked only by simulation** (`npm run test:switch`, 23 scenarios against a fake hub and store, the Windows script run under `pwsh`). Not yet run in Antigravity itself on any platform.
 
 ## [3.3.3] — 2026-11-25
 
