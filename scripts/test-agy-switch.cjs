@@ -79,6 +79,10 @@ lsClient.findLSEndpoints = async () => discover(discoverCalls++, ownPidNow).map(
 const field = (n, b) => Buffer.concat([Buffer.from([(n << 3) | 2, b.length]), b]);
 lsClient.callLSEndpoint = async (ep) => field(1, field(7, Buffer.from(ep.email)));
 lsClient.invalidateLsEndpointCache = () => {};
+// Other windows' hubs in the process list, set per scenario; the real list
+// would count any Antigravity open on this machine.
+let otherHubs = 0;
+agyHub.otherWindowHubCount = async () => otherHubs;
 lsClient.loadLSCert = () => undefined;
 
 // ── fake IDE: starts the hub as a child of this process, respawns it on exit 42 ──
@@ -128,7 +132,7 @@ const globalState = memento(globals);
 const thisWindow = new Map();
 const otherWindow = new Map();
 // Store lock in the temp folder, not ~/.gemini.
-agyAuth.AGY_STORE_LOCK.dir = path.join(dir, 'store.lock');
+if (agyAuth.AGY_STORE_LOCK) agyAuth.AGY_STORE_LOCK.dir = path.join(dir, 'store.lock');
 
 function service(windowState = thisWindow) {
     const s = Object.create(AccountSwitchService.prototype);
@@ -153,12 +157,12 @@ const freshState = (verify) => Object.assign(agyHub.agyState, {
  *   tweak(s)      adjust the service before the switch, e.g. to race it
  */
 async function scenario(mode, { respawnMs = 1_000, maxWaitMs = 60_000, noHub = false, verify = true,
-    discovery = () => [], budgetSpent = false, tweak = null } = {}) {
+    discovery = () => [], budgetSpent = false, tweak = null, otherWindowHubs = 0 } = {}) {
     fs.writeFileSync(storeFile, storeJson(OLD));
     fs.writeFileSync(eventsFile, '');
     freshState(verify);
     secrets.clear(); globals.clear(); thisWindow.clear(); otherWindow.clear(); shown.length = 0; executed.length = 0;
-    discover = discovery; discoverCalls = 0; ownPidNow = null;
+    discover = discovery; discoverCalls = 0; ownPidNow = null; otherHubs = otherWindowHubs;
     AccountSwitchService.AGY_MAX_WAIT_MS = maxWaitMs;
     AccountSwitchService.AGY_HUB_APPEAR_MS = 1_000;
     keeper = new agyHub.AgyHubKeeper(() => {});
@@ -440,4 +444,39 @@ test('verified switch writes nothing when the current sign-in cannot be read', a
     } finally {
         agyAuth.snapshotAgyStore = snap;
     }
+});
+
+// ── macOS (store layout not verified): the paths that must confirm ──
+
+test('macOS, one window, discovery empty: confirms on this window\'s hub', async () => {
+    const r = await scenario('reload', { verify: false });
+    assert.strictEqual(r.result.confirmed, true, JSON.stringify(r));
+    assert.strictEqual(r.store, NEW);
+    assert.strictEqual(r.restarts, 0);
+});
+
+test('macOS, one window, but another window\'s hub in the process list: does not confirm on its own', async () => {
+    const r = await scenario('reload', { verify: false, maxWaitMs: 6_000, otherWindowHubs: 1 });
+    assert.strictEqual(r.result.confirmed, false, JSON.stringify(r));
+});
+
+test('macOS, two windows, both hubs move: confirms', async () => {
+    // The other window's hub moves 3 s after the switch starts.
+    let t0 = 0;
+    const r = await scenario('reload', { verify: false, discovery: (n, own) => {
+        if (n === 0) { t0 = Date.now(); return [{ pid: own, email: OLD }, { pid: '999999', email: OLD }]; }
+        const other = Date.now() - t0 > 3_000 ? NEW : OLD;
+        return [{ pid: own, email: readEmail() === NEW && Date.now() - t0 > 2_500 ? NEW : OLD }, { pid: '999999', email: other }];
+    } });
+    assert.strictEqual(r.result.confirmed, true, JSON.stringify(r));
+    assert.ok(r.ms >= 3_000, 'waited for the other window');
+});
+
+test('macOS, Restart budget spent: confirms while this window\'s agent reloads, nothing handed over', async () => {
+    const r = await scenario('restartOnly', { verify: false, budgetSpent: true });
+    assert.strictEqual(r.result.confirmed, true, JSON.stringify(r));
+    assert.ok(r.shown.some(m => /reloading this window's agent/.test(m)), JSON.stringify(r.shown));
+    assert.strictEqual(r.hostRestarts, 1);
+    assert.strictEqual(r.pending, 0);
+    assert.strictEqual(r.hubEmail, NEW, 'new host\'s hub on the account');
 });

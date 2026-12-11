@@ -337,7 +337,8 @@ export function agyStoreMarkers(): string {
 export const AGY_STORE_LOCK = {
     dir: path.join(os.homedir(), '.gemini', '.ag-switchboard-store.lock'),
     staleMs: 60_000,
-    waitMs: 45_000,
+    /** Longer than staleMs, so a holder that died is taken over rather than reported. */
+    waitMs: 75_000,
 };
 
 export async function withAgyStoreLock<T>(fn: () => Promise<T>): Promise<T> {

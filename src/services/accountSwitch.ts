@@ -438,15 +438,6 @@ export class AccountSwitchService {
         // the new account, or the previous one is put back. The snapshot is
         // taken everywhere, so a write that fails half way is undone too.
         const verify = process.platform !== 'darwin' || agyState.devForceVerify;
-        const snapshot = await snapshotAgyStore();
-        if (verify && !snapshotComplete(snapshot)) {
-            // Without the previous content there is nothing to put back.
-            log.warn(`agy: cannot read the credential store or token file on ${buildSummary()} — nothing written`);
-            this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
-                `The current sign-in could not be read, so the account was not written.\n\n`
-                + `credential store: ${storeShape(snapshot.keyring)}\ntoken file: ${storeShape(snapshot.file)}`);
-            return { confirmed: false };
-        }
         let ownBefore = await findOwnHub();
         if (verify && !ownBefore) {
             // A window that has just opened may still be starting its hub.
@@ -469,10 +460,15 @@ export class AccountSwitchService {
         agyState.switching = true;
         agyState.lastHubAction = '';
         const start = Date.now();
-        const ctx: AgyFinish = { target, email, stored, snapshot, verify, ownPidBefore: ownBefore?.pid, generation, start, uss };
+        const ctx: AgyFinish = { target, email, stored, snapshot: {}, verify, ownPidBefore: ownBefore?.pid, generation, start, uss };
         let outcome: AgyWait;
         try {
-            await withAgyStoreLock(async () => {
+            // Snapshot and write under one lock, so the snapshot never holds
+            // one store from another window's half-done write.
+            const written = await withAgyStoreLock(async () => {
+                const snapshot = ctx.snapshot = await snapshotAgyStore();
+                // Without the previous content there is nothing to put back.
+                if (verify && !snapshotComplete(snapshot)) return false;
                 try {
                     await writeAgyToken({ email, accessToken, refreshToken, expiryTimestamp });
                 } catch (e) {
@@ -480,7 +476,15 @@ export class AccountSwitchService {
                     await restoreAgyStore(snapshot).catch(err => log.error('agy: restore failed:', err?.message));
                     throw e;
                 }
+                return true;
             });
+            if (!written) {
+                log.warn(`agy: cannot read the credential store or token file on ${buildSummary()} — nothing written`);
+                this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
+                    `The current sign-in could not be read, so the account was not written.\n\n`
+                    + `credential store: ${storeShape(ctx.snapshot.keyring)}\ntoken file: ${storeShape(ctx.snapshot.file)}`);
+                return { confirmed: false };
+            }
             log.info(`agy: stored ${email} (was ${stored || 'none'}); hubs [${before.map(h => h.email).join(', ')}]`);
 
             // Keep USS in step for anything in the IDE still reading it. The hubs
