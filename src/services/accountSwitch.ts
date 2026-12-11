@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as crypto from 'crypto';
 import { GoogleAuthService } from './googleAuth';
 import { SwitchAccountOptions, USSApi } from '../types';
 import { getUSS } from '../utils/uss';
@@ -8,8 +9,8 @@ import {
 } from '../shared/protobuf';
 import { createLogger } from '../utils/logger';
 import { tokenFingerprint } from '../utils/tokenFingerprint';
-import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore } from './agyAuth';
-import { agyState, describeOwnHub, findOwnHub, hubCall, hubIdentity } from './agyHub';
+import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore, snapshotComplete, withAgyStoreLock, AgyStoreSnapshot, agyStoreMarkers } from './agyAuth';
+import { agyState, describeOwnHub, findOwnHub, hubIdentity, otherWindowHubCount } from './agyHub';
 import { isLegacyAntigravity, buildSummary } from './ideBuild';
 import { dbExec, dbGet } from '../shared/db';
 import { findLSEndpoints, loadLSCert, callLSEndpoint, invalidateLsEndpointCache, LsEndpoint } from '../utils/lsClient';
@@ -19,6 +20,25 @@ import {
 } from '../constants';
 
 const log = createLogger('AccountSwitch');
+
+interface AgyHubStatus { ep: LsEndpoint; email: string; status: Buffer }
+
+/** How watching the hubs after a 2.6 switch ended. */
+type AgyWait =
+    | { kind: 'confirmed'; hubs: AgyHubStatus[]; reloading?: boolean }
+    | { kind: 'superseded' }
+    /** The keeper is about to restart the extension host; verification resumes after it. */
+    | { kind: 'deferred' }
+    | { kind: 'timeout' };
+
+/** What finishing a 2.6 switch needs, in the switch or after a host restart. */
+interface AgyFinish {
+    target: string; email: string; stored: string; snapshot: AgyStoreSnapshot; verify: boolean;
+    ownPidBefore?: string; generation: number; start: number; uss?: USSApi;
+}
+
+/** A verification handed over across an extension host restart (SecretStorage). */
+interface PendingAgyVerify { target: string; email: string; stored: string; snapshot: AgyStoreSnapshot; at: number }
 
 /** Legacy auth-status key — present in Antigravity 2.0.x and earlier, dropped in 2.5.x */
 const LEGACY_AUTH_STATUS_KEY = 'antigravityAuthStatus';
@@ -152,7 +172,7 @@ export class AccountSwitchService {
     private static readonly REASSERT_INTERVAL_MS = 2_500;
     private static readonly MAX_REASSERTS = 12;
 
-    constructor(_context: vscode.ExtensionContext, authService: GoogleAuthService) {
+    constructor(private readonly context: vscode.ExtensionContext, authService: GoogleAuthService) {
         this.authService = authService;
     }
 
@@ -365,34 +385,47 @@ export class AccountSwitchService {
 
     private static readonly AGY_POLL_MS = 500;
     private static readonly AGY_MAX_WAIT_MS = 60_000;
-    /** Windows/Linux: how long this window's hub gets to take the account before it is put back. */
-    private static readonly AGY_VERIFY_MS = 10_000;
+    /**
+     * Where the store layout is verified: past AGY_MAX_WAIT_MS, a hub that
+     * does not answer (mid-restart) gets this much longer. The keeper's own
+     * steps can take a healthy hub past 60 s (8 s GetAuthStatus, the IDE's
+     * backoff, up to 60 s for a hub to start), so the undo is decided on an
+     * answer, not on silence.
+     */
+    private static readonly AGY_ANSWER_GRACE_MS = 30_000;
+    /** Windows/Linux: how long a window that has just opened gets to start its hub before a switch. */
+    private static readonly AGY_HUB_APPEAR_MS = 10_000;
+    /** A verification left for after an extension host restart, older than this, is not resumed. */
+    private static readonly AGY_PENDING_MAX_AGE_MS = 5 * 60_000;
+    /** globalState: SecretStorage keys of handed-over verifications → when written. */
+    private static readonly AGY_PENDING_KEYS = 'agy.pendingVerifyKeys';
+
+    /** Every hub discovery finds, with the account it reports. */
+    private async probeAgyHubs(): Promise<AgyHubStatus[]> {
+        const ca = loadLSCert();
+        invalidateLsEndpointCache();
+        const out: AgyHubStatus[] = [];
+        for (const ep of await findLSEndpoints()) {
+            const body = await callLSEndpoint(ep, `${LS_SERVICE_PATH}/GetUserStatus`, ca,
+                AccountSwitchService.POLL_REQUEST_TIMEOUT_MS).catch(() => null);
+            const status = body ? extractField(body, 1) : null;
+            if (status) out.push({ ep, email: extractStringField(status, 7).toLowerCase(), status });
+        }
+        return out;
+    }
 
     /**
      * 2.6 switch: store the account where the hubs read it, then let every
-     * window's AgyHubKeeper restart its own hub onto it (see agyHub.ts), and
-     * confirm once every hub reports the target.
+     * window's AgyHubKeeper move its own hub onto it (see agyHub.ts), and
+     * confirm once the hubs report the target.
      */
     private async switchAgy(opts: SwitchAccountOptions, generation: number, uss: USSApi)
         : Promise<{ confirmed: boolean; alreadyActive?: boolean; superseded?: boolean }> {
-        const { email, name, accessToken, refreshToken, expiryTimestamp } = opts;
+        const { email, accessToken, refreshToken, expiryTimestamp } = opts;
         const target = email.toLowerCase();
-        const ca = loadLSCert();
-
-        const probe = async () => {
-            invalidateLsEndpointCache();
-            const out: Array<{ ep: LsEndpoint; email: string; status: Buffer }> = [];
-            for (const ep of await findLSEndpoints()) {
-                const body = await callLSEndpoint(ep, `${LS_SERVICE_PATH}/GetUserStatus`, ca,
-                    AccountSwitchService.POLL_REQUEST_TIMEOUT_MS).catch(() => null);
-                const status = body ? extractField(body, 1) : null;
-                if (status) out.push({ ep, email: extractStringField(status, 7).toLowerCase(), status });
-            }
-            return out;
-        };
 
         const stored = ((await readAgyKeychainIdentity()) || readAgyIdentity()).toLowerCase();
-        const before = await probe();
+        const before = await this.probeAgyHubs();
         if (stored === target && before.length > 0 && before.every(h => h.email === target)) {
             log.info(`${email} is already the account of every hub — nothing to switch`);
             this.scheduleTokenRenewal(refreshToken, expiryTimestamp, email);
@@ -400,121 +433,307 @@ export class AccountSwitchService {
             return { confirmed: true, alreadyActive: true };
         }
 
-        // The Windows and Linux store layouts follow go-keyring's source but
-        // have not been run against a real hub. Keep what is there now, and
-        // if this window's hub does not take the new account, put it back
-        // rather than leave a store the hubs might not be able to read.
-        const snapshot = process.platform === 'darwin' ? null : await snapshotAgyStore();
-
-        const start = Date.now();
-        await writeAgyToken({ email, accessToken, refreshToken, expiryTimestamp });
-        log.info(`agy: stored ${email} (was ${stored || 'none'}); hubs [${before.map(h => h.email).join(', ')}]`);
-
-        if (snapshot) {
-            let own = await findOwnHub();
-            let now = '';
-            if (own) {
-                await hubCall(own, 'GetAuthStatus').catch(e => log.warn('agy: GetAuthStatus failed:', e?.message));
-                const t0 = Date.now();
-                while (Date.now() - t0 < 4_000) {
-                    now = (await hubIdentity(own).catch(() => '')).toLowerCase();
-                    if (now === target) break;
-                    await delay(AccountSwitchService.AGY_POLL_MS);
-                }
-
-                // If GetAuthStatus didn't switch the running hub (e.g. agy 1.5.3 or Windows where
-                // in-process reload is not triggered by GetAuthStatus), trigger Restart RPC.
-                // The IDE respawns the hub cleanly on the newly stored credentials.
-                if (now !== target) {
-                    log.info(`agy: hub stayed on ${now || 'none'} after GetAuthStatus — requesting Restart RPC`);
-                    await hubCall(own, 'Restart').catch(() => { /* exits mid-reply */ });
-                    const tRestart = Date.now();
-                    while (Date.now() - tRestart < 8_000) {
-                        await delay(AccountSwitchService.AGY_POLL_MS);
-                        const freshOwn = await findOwnHub();
-                        if (freshOwn && freshOwn.pid !== own.pid) {
-                            own = freshOwn;
-                            now = (await hubIdentity(own).catch(() => '')).toLowerCase();
-                            if (now === target) break;
-                        }
-                    }
-                }
+        // The Windows and Linux store layouts follow go-keyring's source and
+        // agy's own reads of it: there this window's hub must answer with
+        // the new account, or the previous one is put back. The snapshot is
+        // taken everywhere, so a write that fails half way is undone too.
+        const verify = process.platform !== 'darwin' || agyState.devForceVerify;
+        let ownBefore = await findOwnHub();
+        if (verify && !ownBefore) {
+            // A window that has just opened may still be starting its hub.
+            const t0 = Date.now();
+            while (!ownBefore && Date.now() - t0 < AccountSwitchService.AGY_HUB_APPEAR_MS) {
+                await delay(AccountSwitchService.AGY_POLL_MS);
+                ownBefore = await findOwnHub();
             }
-            if (now !== target) {
-                log.warn(`agy: this window's hub ${own ? `stayed on ${now || '(no answer)'}` : 'was not found'} on ${buildSummary()} — restoring the previous account`);
-                await restoreAgyStore(snapshot).catch(e => log.error('agy: restore failed:', e?.message));
-                const why = own ? '' : `\n\n${await describeOwnHub()}`;
+            if (!ownBefore) {
+                log.warn(`agy: this window's hub was not found on ${buildSummary()} — nothing written`);
                 this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
-                    `This window's hub ${own ? `stayed on its account` : 'was not found'} after the account was written to the credential store.${why}`);
+                    `This window's hub was not found, so the account was not written.\n\n${await describeOwnHub()}`);
                 return { confirmed: false };
             }
-            log.info(`agy: this window's hub took ${email} in ${Date.now() - start}ms (${process.platform})`);
         }
 
-        // Keep USS in step for anything in the IDE still reading it. The hubs
-        // ignore it, so failures here do not affect the switch.
-        try {
-            await uss.OAuthPreferences.setOAuthTokenInfo({
-                accessToken, refreshToken, expiryDateSeconds: expiryTimestamp, tokenType: 'Bearer', isGcpTos: false,
-            });
-        } catch (e: any) { log.warn('agy: USS token write failed:', e?.message); }
-
+        // One actor moves this window's hub: the AgyHubKeeper, woken by the
+        // token file change (GetAuthStatus, then a budgeted Restart, then an
+        // extension host restart). This method only writes and watches.
         agyState.switching = true;
+        agyState.lastHubAction = '';
+        const start = Date.now();
+        const ctx: AgyFinish = { target, email, stored, snapshot: {}, verify, ownPidBefore: ownBefore?.pid, generation, start, uss };
+        let outcome: AgyWait;
         try {
-            const ownPid = (await findOwnHub())?.pid;
-            let noOtherHubsCount = 0;
-            while (Date.now() - start < AccountSwitchService.AGY_MAX_WAIT_MS) {
-                if (generation !== this.switchGeneration) return { confirmed: false, superseded: true };
-                // Another window switched after us: the store names someone else.
-                if (readAgyIdentity().toLowerCase() !== target) {
-                    log.info(`agy: switch to ${email} superseded by ${readAgyIdentity()} from another window`);
-                    return { confirmed: false, superseded: true };
+            // Snapshot and write under one lock, so the snapshot never holds
+            // one store from another window's half-done write.
+            const written = await withAgyStoreLock(async () => {
+                const snapshot = ctx.snapshot = await snapshotAgyStore();
+                // Without the previous content there is nothing to put back.
+                if (verify && !snapshotComplete(snapshot)) return false;
+                try {
+                    await writeAgyToken({ email, accessToken, refreshToken, expiryTimestamp });
+                } catch (e) {
+                    log.error('agy: writing the account failed, putting the previous one back:', (e as Error)?.message);
+                    await restoreAgyStore(snapshot).catch(err => log.error('agy: restore failed:', err?.message));
+                    throw e;
                 }
-                await delay(AccountSwitchService.AGY_POLL_MS);
-                const hubs = await probe();
-                // This window's hub moves only once the extension host restarts,
-                // which waits for us — so do not wait for it.
-                const relevant = agyState.hostRestartPending ? hubs.filter(h => h.ep.pid !== ownPid) : hubs;
-                if (relevant.length > 0 && relevant.every(h => h.email === target)) {
-                    log.info(`agy: every hub on ${email} after ${Date.now() - start}ms`);
-                    await this.pushUserStatusToUSS(uss, hubs[0].status).catch(() => { /* cosmetic */ });
-                    this.scheduleTokenRenewal(refreshToken, expiryTimestamp, email);
-                    vscode.window.showInformationMessage(`✅ Switched to ${email}`);
-                    return { confirmed: true };
-                }
-
-                // If own hub is already verified on target, and no other hubs exist across consecutive probes
-                // (e.g. single window setup, or other hubs have already exited). Only the
-                // Windows/Linux path above verifies its own hub; on macOS an empty probe
-                // means the hubs are still restarting, not that the switch landed.
-                if (snapshot && relevant.length === 0 && (!before.length || before.every(h => h.ep.pid === ownPid))) {
-                    noOtherHubsCount++;
-                    if (noOtherHubsCount >= 8) { // ~2 seconds of stability
-                        log.info(`agy: single hub verified on ${email} after ${Date.now() - start}ms`);
-                        this.scheduleTokenRenewal(refreshToken, expiryTimestamp, email);
-                        vscode.window.showInformationMessage(`✅ Switched to ${email}`);
-                        return { confirmed: true };
-                    }
-                } else {
-                    noOtherHubsCount = 0;
-                }
+                return true;
+            });
+            if (!written) {
+                log.warn(`agy: cannot read the credential store or token file on ${buildSummary()} — nothing written`);
+                this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
+                    `The current sign-in could not be read, so the account was not written.\n\n`
+                    + `credential store: ${storeShape(ctx.snapshot.keyring)}\ntoken file: ${storeShape(ctx.snapshot.file)}`);
+                return { confirmed: false };
             }
+            log.info(`agy: stored ${email} (was ${stored || 'none'}); hubs [${before.map(h => h.email).join(', ')}]`);
+
+            // Keep USS in step for anything in the IDE still reading it. The hubs
+            // ignore it, so failures here do not affect the switch.
+            try {
+                await uss.OAuthPreferences.setOAuthTokenInfo({
+                    accessToken, refreshToken, expiryDateSeconds: expiryTimestamp, tokenType: 'Bearer', isGcpTos: false,
+                });
+            } catch (e: any) { log.warn('agy: USS token write failed:', e?.message); }
+
+            outcome = await this.awaitAgyHubs(ctx, before, true);
+            // The keeper restarts the extension host as soon as `switching`
+            // drops, so the verification is handed over before that.
+            if (outcome.kind === 'deferred' && !await this.savePendingAgy(ctx)) outcome = { kind: 'timeout' };
         } finally {
             agyState.switching = false;
         }
-        log.warn(`agy: hubs not all on ${email} after ${AccountSwitchService.AGY_MAX_WAIT_MS}ms on ${buildSummary()}`);
-        this.scheduleTokenRenewal(refreshToken, expiryTimestamp, email);
+        return this.finishAgy(outcome, ctx);
+    }
+
+    /**
+     * Watch the hubs until the switch is decided. Only the keeper moves a
+     * hub; this reads.
+     *
+     * Where the layout is verified, the switch is confirmed only on this
+     * window's own hub answering with the target, re-found each time (its pid
+     * changes on a restart), and no discovered hub saying otherwise. When the
+     * keeper has spent its Restart budget it restarts the extension host,
+     * which ends this process: the verification is then handed over
+     * ('deferred') and resumed on activation, at most once.
+     */
+    private async awaitAgyHubs(c: AgyFinish, before: AgyHubStatus[], mayDefer: boolean): Promise<AgyWait> {
+        const { target, verify } = c;
+        const ownAnswer = async () => {
+            const own = await findOwnHub();
+            return own ? (await hubIdentity(own).catch(() => '')).toLowerCase() : '';
+        };
+        // Where unverified (macOS) an empty discovery means hubs are
+        // restarting; this window's hub alone confirms only if no other
+        // window has a hub to move, by discovery before the switch and by
+        // the process list (discovery may have been empty then too).
+        let ownOnly: boolean | undefined;
+        const isOwnOnly = async () => ownOnly ??=
+            before.every(h => h.ep.pid === c.ownPidBefore) && (await otherWindowHubCount()) === 0;
+        const maxWait = agyState.devFailSwitch ? 15_000 : AccountSwitchService.AGY_MAX_WAIT_MS;
+        const cap = maxWait + (verify && !agyState.devFailSwitch ? AccountSwitchService.AGY_ANSWER_GRACE_MS : 0);
+        let ownStable = 0;
+        while (Date.now() - c.start < cap) {
+            if (c.generation !== this.switchGeneration) return { kind: 'superseded' };
+            // Another window switched after us: the store names someone else.
+            if (readAgyIdentity().toLowerCase() !== target) {
+                log.info(`agy: switch to ${c.email} superseded by ${readAgyIdentity()} from another window`);
+                return { kind: 'superseded' };
+            }
+            await delay(AccountSwitchService.AGY_POLL_MS);
+            const hubs = await this.probeAgyHubs();
+            const late = Date.now() - c.start >= maxWait;
+            if (agyState.devFailSwitch) { if (late) break; continue; }
+
+            if (verify) {
+                if (agyState.hostRestartPending) {
+                    if (mayDefer) return { kind: 'deferred' };
+                    break; // resumed after one host restart: never cause another
+                }
+                const contradicted = hubs.some(h => h.email !== target);
+                if (contradicted && !late) { ownStable = 0; continue; }
+                const own = await ownAnswer();
+                if (own === target && !contradicted) {
+                    // Discovery agreeing backs the answer up; alone, hold it a moment.
+                    if (hubs.length > 0 || ++ownStable >= 4) return { kind: 'confirmed', hubs };
+                } else {
+                    ownStable = 0;
+                }
+                // Past the minute, stop on an answer that is not the target;
+                // a silent hub is restarting, one on the target is being held.
+                if (late && own && (own !== target || contradicted)) break;
+                continue;
+            }
+
+            if (late) break;
+            // This window's hub moves only once the extension host restarts,
+            // which waits for us, so do not wait for it.
+            const deferOwn = agyState.hostRestartPending;
+            const relevant = deferOwn ? hubs.filter(h => h.ep.pid !== c.ownPidBefore) : hubs;
+            if (relevant.length > 0 && relevant.every(h => h.email === target)) return { kind: 'confirmed', hubs };
+            if (relevant.length === 0 && await isOwnOnly()) {
+                if (deferOwn) return { kind: 'confirmed', hubs, reloading: true };
+                // Discovery can come back empty while this window's hub
+                // answers directly. Confirm on its own answer, held a moment.
+                ownStable = (await ownAnswer()) === target ? ownStable + 1 : 0;
+                if (ownStable >= 4) return { kind: 'confirmed', hubs };
+            } else {
+                ownStable = 0;
+            }
+        }
+        return { kind: 'timeout' };
+    }
+
+    /** Act on how the wait ended: confirm, hand over, undo or report. */
+    private async finishAgy(o: AgyWait, c: AgyFinish): Promise<{ confirmed: boolean; superseded?: boolean }> {
+        switch (o.kind) {
+            case 'confirmed':
+                log.info(`agy: ${c.email} confirmed after ${Date.now() - c.start}ms (${process.platform}${o.reloading ? ", this window's hub on host restart" : ''})`);
+                if (o.hubs.length && c.uss) await this.pushUserStatusToUSS(c.uss, o.hubs[0].status).catch(() => { /* cosmetic */ });
+                vscode.window.showInformationMessage(o.reloading
+                    ? `✅ Switched to ${c.email} (reloading this window's agent)` : `✅ Switched to ${c.email}`);
+                return { confirmed: true };
+            case 'superseded':
+                return { confirmed: false, superseded: true };
+            case 'deferred':
+                log.info(`agy: ${c.email} stored; verification continues after the extension host restart`);
+                vscode.window.showInformationMessage(`Switching to ${c.email}: reloading this window's agent to finish`);
+                return { confirmed: false };
+        }
+
+        const seconds = Math.round((Date.now() - c.start) / 1000);
+        log.warn(`agy: hubs not all on ${c.email} after ${seconds}s on ${buildSummary()}`);
+        const diagnosis = await this.agyDiagnosis(c.target, c.stored, c.ownPidBefore, c.verify ? c.snapshot : null);
+        if (c.verify) {
+            const own = await findOwnHub();
+            const now = own ? (await hubIdentity(own).catch(() => '')).toLowerCase() : '';
+            if (now !== c.target) {
+                // Checked again under the store lock, after the slow
+                // diagnosis: a newer switch, from this window or another, owns
+                // the store now and must not be overwritten. Every writer
+                // writes the token file, so it names the newest switch; an
+                // unreadable credential store is ours to undo.
+                const undone = await withAgyStoreLock(async () => {
+                    const keyring = (await readAgyKeychainIdentity().catch(() => '')).toLowerCase();
+                    if (c.generation !== this.switchGeneration || readAgyIdentity().toLowerCase() !== c.target
+                        || (keyring && keyring !== c.target)) return false;
+                    log.warn(`agy: this window's hub is on ${now || '(no answer)'} — restoring the previous account`);
+                    await restoreAgyStore(c.snapshot).catch(e => log.error('agy: restore failed:', e?.message));
+                    return true;
+                }).catch(e => { log.error('agy: undo skipped:', e?.message); return false; });
+                if (!undone) {
+                    log.info(`agy: a newer switch owns the store; not undoing ${c.email}`);
+                    return { confirmed: false, superseded: true };
+                }
+                this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
+                    `This window's hub did not take the account within ${seconds} s of it being written to the credential store.\n\n${diagnosis}`);
+                return { confirmed: false };
+            }
+        }
         // A minute without every hub moving is not a slow switch: on tested
-        // builds it lands in 2-3s. The likeliest cause is an Antigravity or
+        // builds it lands in 2-5 s. The likeliest cause is an Antigravity or
         // agy update that changed how hubs take the account, so say so and
         // make the report carry the versions.
-        this.offerReport(`Switching to ${email} has not reached every window after a minute. ${buildSummary()} may not be supported yet.`,
-            'A switch did not reach every window within 60 s.');
+        this.offerReport(`Switching to ${c.email} has not reached every window after a minute. ${buildSummary()} may not be supported yet.`,
+            `A switch did not reach every window within ${seconds} s.\n\n${diagnosis}`);
         return { confirmed: false };
+    }
+
+    /**
+     * Where this window's handed-over verification is found again. Not
+     * vscode.env.sessionId: with telemetry unsupported the IDE answers every
+     * window with the constant "someValue.sessionId" (NullTelemetryService in
+     * the workbench). workspaceState is this window's own (one window per
+     * folder or empty window) and outlives an extension host restart; it
+     * holds only a random id, the record itself is in SecretStorage.
+     */
+    private static readonly AGY_PENDING_ID = 'agy.pendingVerifyId';
+    private static pendingAgyKey(id: string): string { return `agy.pendingVerify.${id}`; }
+
+    /**
+     * In SecretStorage: the snapshot holds the previous account's tokens. The
+     * key is also listed in globalState, so a record whose window never came
+     * back (closed mid-restart) is swept by the next window that activates.
+     */
+    private async savePendingAgy(c: AgyFinish): Promise<boolean> {
+        const rec: PendingAgyVerify = { target: c.target, email: c.email, stored: c.stored, snapshot: c.snapshot, at: Date.now() };
+        const key = AccountSwitchService.pendingAgyKey(crypto.randomUUID());
+        try {
+            const keys = this.context.globalState.get<Record<string, number>>(AccountSwitchService.AGY_PENDING_KEYS, {});
+            await this.context.globalState.update(AccountSwitchService.AGY_PENDING_KEYS, { ...keys, [key]: rec.at });
+            await this.context.secrets.store(key, JSON.stringify(rec));
+            await this.context.workspaceState.update(AccountSwitchService.AGY_PENDING_ID, key);
+            return true;
+        } catch (e) {
+            log.warn('agy: cannot keep the verification across the restart:', (e as Error)?.message);
+            return false;
+        }
+    }
+
+    /**
+     * After an extension host restart the keeper caused mid-switch: finish
+     * verifying that switch on the new hub, then confirm or undo it. Once.
+     */
+    async resumeAgySwitch(): Promise<void> {
+        const key = this.context.workspaceState.get<string>(AccountSwitchService.AGY_PENDING_ID) ?? '';
+        if (key) await Promise.resolve(this.context.workspaceState.update(AccountSwitchService.AGY_PENDING_ID, undefined)).catch(() => { /* swept later */ });
+        // Drop this window's entry and every expired one from other windows.
+        const keys = this.context.globalState.get<Record<string, number>>(AccountSwitchService.AGY_PENDING_KEYS, {});
+        const keep: Record<string, number> = {};
+        for (const [k, at] of Object.entries(keys)) {
+            if (k !== key && Date.now() - at <= AccountSwitchService.AGY_PENDING_MAX_AGE_MS) keep[k] = at;
+            else if (k !== key) await Promise.resolve(this.context.secrets.delete(k)).catch(() => { /* gone */ });
+        }
+        if (Object.keys(keep).length !== Object.keys(keys).length) {
+            await Promise.resolve(this.context.globalState.update(AccountSwitchService.AGY_PENDING_KEYS, keep)).catch(() => { /* retried next time */ });
+        }
+        if (!key) return;
+        const raw = await Promise.resolve(this.context.secrets.get(key)).catch(() => undefined);
+        if (!raw) return;
+        await Promise.resolve(this.context.secrets.delete(key)).catch(() => { /* read once either way */ });
+        let rec: PendingAgyVerify;
+        try { rec = JSON.parse(raw); } catch { return; }
+        if (!rec?.target || !rec.snapshot || Date.now() - rec.at > AccountSwitchService.AGY_PENDING_MAX_AGE_MS) return;
+
+        log.info(`agy: resuming the verification of ${rec.email} after the extension host restart`);
+        const generation = ++this.switchGeneration;
+        const ctx: AgyFinish = { target: rec.target, email: rec.email, stored: rec.stored, snapshot: rec.snapshot,
+            verify: true, generation, start: Date.now(), uss: getUSS() ?? undefined };
+        agyState.switching = true;
+        let outcome: AgyWait;
+        try {
+            outcome = await this.awaitAgyHubs(ctx, [], false);
+        } finally {
+            agyState.switching = false;
+        }
+        await this.finishAgy(outcome, ctx);
+    }
+
+    /**
+     * What a failed switch looked like, for the bug report. Says only how
+     * each store and this window's hub relate to the requested and previous
+     * accounts, never an address or token.
+     */
+    private async agyDiagnosis(target: string, previous: string, ownPidBefore?: string, snapshot?: AgyStoreSnapshot | null): Promise<string> {
+        const rel = (e: string) => {
+            e = e.toLowerCase();
+            return !e ? 'nothing readable' : e === target ? 'the new account' : e === previous ? 'the previous account' : 'a third account';
+        };
+        const own = await findOwnHub();
+        const ownNow = own ? await hubIdentity(own).catch(() => '') : '';
+        return [
+            `credential store: ${rel(await readAgyKeychainIdentity().catch(() => ''))}`,
+            `token file: ${rel(readAgyIdentity())}`,
+            `this window's hub: ${own ? `${own.pid === ownPidBefore ? 'same process' : 'restarted'}, answers with ${rel(ownNow)}` : 'not running'}`,
+            `last hub action: ${agyState.lastHubAction || 'none'}`,
+            `agy sign-in slots: ${agyStoreMarkers()}`,
+            ...(snapshot ? [`credential store before the switch: ${storeShape(snapshot.keyring)}`,
+                `token file before the switch: ${storeShape(snapshot.file)}`] : []),
+        ].join('\n');
     }
 
     /** Warning with a button that opens an issue prefilled with the build (no account data). */
     private offerReport(message: string, detail: string): void {
+        agyState.lastReport = detail;
         void vscode.window.showWarningMessage(message, 'Report issue').then(choice => {
             if (choice !== 'Report issue') return;
             const version = vscode.extensions.getExtension('erennyuksell.ag-multi-account-switchboard')?.packageJSON.version ?? '?';
@@ -1281,3 +1500,18 @@ function delay(ms: number): Promise<void> {
 
 
 // findActiveLanguageServers, loadLSCert, callLSEndpoint → moved to src/utils/lsClient.ts
+
+/**
+ * Layout of a stored identity, for reports: agy 1.5.4 changed how a sign-in
+ * too large for Windows Credential Manager is kept, so whether the stored
+ * value carries a token tells the two layouts apart. No value is included.
+ */
+function storeShape(raw: string | null | undefined): string {
+    if (raw === undefined) return 'unreadable';
+    if (raw === null) return 'absent';
+    let v: unknown;
+    try { v = JSON.parse(raw); } catch { return `not JSON, ${Buffer.byteLength(raw)} bytes`; }
+    const token = (v as any)?.token;
+    const hasToken = !!(token && typeof token === 'object' && (token.access_token || token.refresh_token));
+    return `JSON ${hasToken ? 'with' : 'without'} a token, ${Buffer.byteLength(raw)} bytes`;
+}

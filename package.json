@@ -3,7 +3,7 @@
   "displayName": "AG Multi-Account Switchboard",
   "description": "Switch between Antigravity accounts instantly. Monitor AI quotas, token budgets and reset timers — all in one sidebar panel.",
   "icon": "assets/icon.png",
-  "version": "3.3.3",
+  "version": "3.3.4",
   "publisher": "erennyuksell",
   "license": "MIT",
   "repository": {
@@ -162,7 +162,8 @@
     "watch": "tsc -watch -p ./tsconfig.extension.json",
     "watch:webview": "node esbuild.webview.mjs --watch",
     "package": "npm run compile:extension && node esbuild.webview.mjs --production && vsce package",
-    "publish:ovsx": "ovsx publish *.vsix"
+    "publish:ovsx": "ovsx publish *.vsix",
+    "test:switch": "npm run compile:extension && node --test scripts/test-agy-switch.cjs"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

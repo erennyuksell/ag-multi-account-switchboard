@@ -29,7 +29,7 @@ import { extractField, extractStringField } from '../shared/protobuf';
 import { LS_SERVICE_PATH } from '../constants';
 import { tokenFingerprint } from '../utils/tokenFingerprint';
 import { isAgyMode, readAgyIdentity, readAgyKeychainIdentity, writeAgyToken, readKeychainJson, writeKeychainJson, snapshotAgyStore, restoreAgyStore } from '../services/agyAuth';
-import { findOwnHub, hubCall, hubIdentity } from '../services/agyHub';
+import { agyState, findOwnHub, hubCall, hubIdentity } from '../services/agyHub';
 import { ideVersion, isLegacyAntigravity } from '../services/ideBuild';
 import { createLogger } from '../utils/logger';
 
@@ -301,6 +301,14 @@ export class DevControl implements vscode.Disposable {
                     await this.quotaManager.refresh();
                     result = this.quotaManager.getDebugSnapshot();
                     break;
+                case 'devFlags': {
+                    const a = cmd.args ?? {};
+                    if (a.forceVerify !== undefined) agyState.devForceVerify = String(a.forceVerify) === 'true';
+                    if (a.failSwitch !== undefined) agyState.devFailSwitch = String(a.failSwitch) === 'true';
+                    result = { forceVerify: agyState.devForceVerify, failSwitch: agyState.devFailSwitch,
+                        lastHubAction: agyState.lastHubAction, lastReport: agyState.lastReport };
+                    break;
+                }
                 case 'restartExtensionHost':
                     result = 'restarting';
                     after = () => { void vscode.commands.executeCommand('workbench.action.restartExtensionHost'); };
